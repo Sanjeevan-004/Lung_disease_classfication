@@ -1,0 +1,162 @@
+# ================== ICBHI CNN-LSTM MODEL ==================
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+!pip install librosa tensorflow scikit-learn pandas numpy matplotlib seaborn
+
+import os, librosa, numpy as np, pandas as pd, matplotlib.pyplot as plt, seaborn as sns
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import confusion_matrix, classification_report
+from tensorflow.keras.utils import to_categorical
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Conv2D, MaxPooling2D, BatchNormalization
+from tensorflow.keras.layers import LSTM, Dense, Dropout, Reshape
+from tensorflow.keras.optimizers import Adam
+from IPython.display import Audio, display
+
+# Paths
+DATASET_PATH = "/content/drive/MyDrive/archive/ICBHI_final_database"
+CSV_PATH = "/content/drive/MyDrive/archive/patient_diagnosis.csv"
+
+# Load CSV
+df = pd.read_csv(CSV_PATH)
+df["Binary_Class"] = df["Diagnosis"].apply(
+    lambda x: "Normal" if x == "Healthy" else "Abnormal"
+)
+
+# MFCC segmentation
+def extract_mfcc_segments(path, segment_length=5, sr=22050):
+    audio, sr = librosa.load(path, sr=sr, mono=True)
+    seg_len = segment_length * sr
+    features = []
+
+    for start in range(0, len(audio) - seg_len, seg_len):
+        seg = audio[start:start + seg_len]
+        mfcc = librosa.feature.mfcc(
+            y=seg, sr=sr, n_mfcc=40, n_fft=2048, hop_length=512
+        )
+        if mfcc.shape[1] < 216:
+            mfcc = np.pad(mfcc, ((0,0),(0,216-mfcc.shape[1])))
+        else:
+            mfcc = mfcc[:, :216]
+        features.append(mfcc)
+
+    return features
+
+# Build dataset
+X, y = [], []
+audio_samples = {}
+
+for file in os.listdir(DATASET_PATH):
+    if file.endswith(".wav"):
+        pid = int(file.split("_")[0])
+        label = df[df["Patient_ID"] == pid]["Binary_Class"].values
+        if len(label) == 0:
+            continue
+
+        if label[0] not in audio_samples:
+            audio_samples[label[0]] = os.path.join(DATASET_PATH, file)
+
+        segments = extract_mfcc_segments(os.path.join(DATASET_PATH, file))
+        for seg in segments:
+            X.append(seg)
+            y.append(label[0])
+
+X = np.array(X)
+y = np.array(y)
+
+print("Samples:", X.shape)
+print("Classes:", np.unique(y))
+
+le = LabelEncoder()
+y_enc = to_categorical(le.fit_transform(y))
+X = X[..., np.newaxis]
+
+# Split
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y_enc, test_size=0.2, random_state=42, stratify=y_enc
+)
+
+# Model
+model = Sequential([
+    Conv2D(32,(3,3),activation="relu",input_shape=X_train.shape[1:]),
+    BatchNormalization(),
+    MaxPooling2D((2,2)),
+
+    Conv2D(64,(3,3),activation="relu"),
+    BatchNormalization(),
+    MaxPooling2D((2,2)),
+
+    Reshape((-1,64)),
+    LSTM(64),
+
+    Dense(64,activation="relu"),
+    Dropout(0.5),
+    Dense(2,activation="softmax")
+])
+
+model.compile(
+    optimizer=Adam(0.0003),
+    loss="categorical_crossentropy",
+    metrics=["accuracy"]
+)
+
+model.summary()
+
+# Train
+history = model.fit(
+    X_train, y_train,
+    epochs=40,
+    batch_size=32,
+    validation_data=(X_test, y_test),
+    verbose=1
+)
+
+# Evaluate
+loss, acc = model.evaluate(X_test, y_test)
+print(f"\n FINAL ACCURACY: {acc*100:.2f}%")
+
+# Confusion Matrix
+y_pred = np.argmax(model.predict(X_test), axis=1)
+y_true = np.argmax(y_test, axis=1)
+
+cm = confusion_matrix(y_true, y_pred)
+plt.figure(figsize=(5,4))
+sns.heatmap(cm, annot=True, fmt="d",
+            xticklabels=le.classes_,
+            yticklabels=le.classes_,
+            cmap="Blues")
+plt.title("CONFUSION Matrix")
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+plt.show()
+
+print("\nClassification Report:\n")
+print(classification_report(y_true, y_pred, target_names=le.classes_))
+
+
+print("\n🔊 PLAYING SAMPLE LUNG SOUNDS WITH PREDICTION\n")
+
+for class_name, audio_path in audio_samples.items():
+    audio, sr = librosa.load(audio_path, sr=22050, duration=10)
+
+    # Predict
+    mfcc = librosa.feature.mfcc(y=audio, sr=sr, n_mfcc=40)
+    mfcc = mfcc[:, :216]
+    mfcc = mfcc[np.newaxis, ..., np.newaxis]
+
+    pred = model.predict(mfcc)
+    predicted_class = le.inverse_transform([np.argmax(pred)])[0]
+
+    print(f"Actual Class: {class_name}")
+    print(f"Predicted Class: {predicted_class}")
+    display(Audio(audio, rate=sr))
+    print("-"*50)
+
+# Save model
+model.save("/content/drive/MyDrive/lung_sound_binary_model.h5")
+print("\nModel saved as lung_sound_model.h5")
+
+
